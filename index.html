@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Simple Productivity — PWA & Collaboration</title>
+
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css" />
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#7b2cbf"/>
+</head>
+<body>
+  <main class="app" id="app" aria-live="polite">
+    <header class="app-header">
+      <div class="brand">
+        <div class="logo" aria-hidden="true"></div>
+        <div>
+          <h1 class="title">Simple Productivity</h1>
+          <p class="subtitle">Offline-first • Real-time collaboration</p>
+        </div>
+      </div>
+
+      <div class="controls">
+        <button id="installBtn" class="btn">Install</button>
+        <button id="loginBtn" class="btn">Login (Google)</button>
+        <button id="logoutBtn" class="btn" hidden>Logout</button>
+      </div>
+    </header>
+
+    <section class="composer">
+      <form id="taskForm" class="task-form" autocomplete="off">
+        <input id="taskInput" class="input" name="task" type="text" placeholder="Add a task (collaborate with a team!)" required />
+        <select id="priority" class="select">
+          <option value="low">Low</option>
+          <option value="normal" selected>Normal</option>
+          <option value="high">High</option>
+          <option value="critical">Critical</option>
+        </select>
+        <button type="submit" class="btn primary">Add</button>
+      </form>
+
+      <div class="team-controls">
+        <input id="teamIdInput" class="input" placeholder="Team ID (leave blank to use personal space)" />
+        <button id="createTeamBtn" class="btn">Create Team</button>
+        <button id="joinTeamBtn" class="btn">Join Team</button>
+        <div id="presence" class="presence">People here: <span id="presenceCount">0</span></div>
+      </div>
+    </section>
+
+    <section class="list-area">
+      <div class="list-header">
+        <h2 id="taskCount">0 tasks</h2>
+        <div class="list-actions">
+          <button id="clearDone" class="btn">Clear done</button>
+          <button id="clearAll" class="btn danger">Clear all</button>
+        </div>
+      </div>
+
+      <ul id="taskList" class="task-list"></ul>
+      <div id="emptyState" class="empty" hidden>No tasks yet — add some to try collaboration ✨</div>
+    </section>
+
+    <section class="info-area">
+      <p>Current space: <strong id="currentSpace">personal</strong></p>
+    </section>
+
+    <footer class="app-footer">
+      <small>Works offline • Syncs when online • Share team ID with collaborators</small>
+    </footer>
+  </main>
+
+  <!-- Firebase (compat libs used for easier snippet style) -->
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+
+  <script>
+  /*************************************************************************
+   * IMPORTANT:
+   * Replace the firebaseConfig object below with your Firebase project's
+   * config values (apiKey, authDomain, projectId, etc.). Enable:
+   *  - Authentication (Google sign-in)
+   *  - Firestore (in test or secure rules mode)
+   *************************************************************************/
+ const firebaseConfig = {
+  apiKey: "AIzaSyDY-gHrJTmkV1RPPNp6czzSo4jhnQ84ILA",
+  authDomain: "elevateweb-d91f0-9b6f6c.firebaseapp.com",
+  projectId: "elevateweb-d91f0-9b6f6c",
+  storageBucket: "elevateweb-d91f0-9b6f6c.firebasestorage.app",
+  messagingSenderId: "759843431078",
+  appId: "1:759843431078:web:8cce2f11e480fd72bcca67"
+};
+  firebase.initializeApp(firebaseConfig);
+  const auth = firebase.auth();
+  const db = firebase.firestore();
+
+  (function(){
+    // Local state
+    const LS_KEY = 'prod_pwa_v6_tasks';
+    const taskListEl = document.getElementById('taskList');
+    const taskForm = document.getElementById('taskForm');
+    const taskInput = document.getElementById('taskInput');
+    const prioritySelect = document.getElementById('priority');
+    const taskCount = document.getElementById('taskCount');
+    const emptyState = document.getElementById('emptyState');
+    const loginBtn = document.getElementById('loginBtn');
+    const logoutBtn = document.getElementById('logoutBtn');
+    const createTeamBtn = document.getElementById('createTeamBtn');
+    const joinTeamBtn = document.getElementById('joinTeamBtn');
+    const teamIdInput = document.getElementById('teamIdInput');
+    const currentSpaceEl = document.getElementById('currentSpace');
+    const presenceCountEl = document.getElementById('presenceCount');
+    const installBtn = document.getElementById('installBtn');
+
+    // collaboration keys
+    let user = null;
+    let localTasks = loadTasks();            // array of tasks (local fallback)
+    let unsubscribeRemote = null;            // firestore listener unsubscribe
+    let presenceInterval = null;
+    let currentSpace = null;                 // null = personal (user.uid if logged), or 'team_<id>'
+
+    // PWA install prompt
+    let deferredPrompt = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      installBtn.style.display = 'inline-block';
+    });
+    installBtn.addEventListener('click', async () => {
+      if(!deferredPrompt) return;
+      deferredPrompt.prompt();
+      const choice = await deferredPrompt.userChoice;
+      deferredPrompt = null;
+      installBtn.style.display = 'none';
+    });
+
+    // Service worker registration
+    if('serviceWorker' in navigator){
+      navigator.serviceWorker.register('service-worker.js').then(()=> {
+        console.log('Service worker registered');
+      }).catch(err => console.warn('SW registration failed:', err));
+    }
+
+    // Auth
+    loginBtn.addEventListener('click', () => {
+      const provider = new firebase.auth.GoogleAuthProvider();
+      auth.signInWithPopup(provider).then(result => {
+        user = result.user;
+        loginBtn.hidden = true; logoutBtn.hidden = false;
+        // set personal space to user's uid by default
+        setSpace(`user_${user.uid}`);
+      }).catch(console.error);
+    });
+    logoutBtn.addEventListener('click', () => {
+      auth.signOut().then(()=> {
+        user = null;
+        loginBtn.hidden = false; logoutBtn.hidden = true;
+        setSpace(null);
+      });
+    });
+
+    // Team controls
+    createTeamBtn.addEventListener('click', async () => {
+      const id = 'team_' + Math.random().toString(36).slice(2,8);
+      teamIdInput.value = id;
+      setSpace(id);
+      alert('Team created! Share this Team ID with collaborators:\n\n' + id);
+    });
+    joinTeamBtn.addEventListener('click', () => {
+      const id = teamIdInput.value.trim();
+      if(!id) return alert('Enter a Team ID to join.');
+      setSpace(id);
+    });
+
+    function setSpace(spaceId){
+      // unsubscribe previous listener & presence
+      if(unsubscribeRemote) { unsubscribeRemote(); unsubscribeRemote = null; }
+      if(presenceInterval) { clearInterval(presenceInterval); presenceInterval = null; }
+
+      currentSpace = spaceId || (user ? `user_${user.uid}` : null);
+      currentSpaceEl.textContent = currentSpace || 'personal (local only)';
+      // start remote sync if space is set and Firestore is available
+      if(currentSpace){
+        // sync local tasks into remote if no remote exists
+        // we'll listen to remote collection: spaces/{spaceId}/tasks
+        const colRef = db.collection('spaces').doc(currentSpace).collection('tasks');
+        // initial push of local tasks if remote empty
+        colRef.limit(1).get().then(snapshot => {
+          if(snapshot.empty && localTasks.length){
+            localTasks.slice(0,50).forEach(t => colRef.doc(t.id).set(t).catch(()=>{}));
+          }
+        }).catch(()=>{});
+        unsubscribeRemote = colRef.onSnapshot(snapshot => {
+          // convert snapshot into tasks array and merge
+          snapshot.docChanges().forEach(change => {
+            const r = change.doc.data();
+            if(change.type === 'added' || change.type === 'modified'){
+              // update or add locally
+              const idx = localTasks.findIndex(x=>x.id===r.id);
+              if(idx >= 0) localTasks[idx] = r;
+              else localTasks.unshift(r);
+            } else if(change.type === 'removed'){
+              localTasks = localTasks.filter(x => x.id !== r.id);
+            }
+          });
+          saveLocalTasks();
+          render();
+        }, err => {
+          console.warn('Realtime listen error', err);
+        });
+
+        // presence: set a presence doc and update every 10s
+        const presenceRef = db.collection('spaces').doc(currentSpace).collection('presence').doc(user ? user.uid : 'guest_' + Math.random().toString(36).slice(2,6));
+        function updatePresence(){
+          presenceRef.set({ts: firebase.firestore.FieldValue.serverTimestamp()}).catch(()=>{});
+          // remove stale presence (server TTL not set here; we'll read and count recent)
+          db.collection('spaces').doc(currentSpace).collection('presence').where('ts','!=',null).get().then(s => {
+            const now = Date.now();
+            let count = 0;
+            s.forEach(doc => {
+              const d = doc.data();
+              if(!d.ts) return;
+              const t = d.ts.toMillis ? d.ts.toMillis() : (new Date(d.ts)).getTime();
+              if(now - t < 35_000) count++;
+            });
+            presenceCountEl.textContent = count;
+          }).catch(()=> {});
+        }
+        updatePresence();
+        presenceInterval = setInterval(updatePresence, 10_000);
+      } else {
+        presenceCountEl.textContent = 0;
+      }
+
+      render();
+    }
+
+    // Task CRUD & UI
+    taskForm.addEventListener('submit', e => {
+      e.preventDefault();
+      const text = taskInput.value.trim(); if(!text) return;
+      const t = {
+        id: 't_' + Date.now() + '_' + Math.random().toString(36).slice(2,6),
+        text, done: false,
+        priority: prioritySelect.value,
+        created: new Date().toISOString()
+      };
+      localTasks.unshift(t);
+      saveLocalTasks();
+      // push remote if we're in a synced space
+      if(currentSpace){
+        db.collection('spaces').doc(currentSpace).collection('tasks').doc(t.id).set(t).catch(()=>{});
+      }
+      taskInput.value = '';
+      render();
+    });
+
+    document.getElementById('clearDone').addEventListener('click', () => {
+      const doneIds = localTasks.filter(t => t.done).map(t => t.id);
+      localTasks = localTasks.filter(t => !t.done);
+      saveLocalTasks();
+      if(currentSpace){
+        const batch = db.batch();
+        doneIds.forEach(id => {
+          const ref = db.collection('spaces').doc(currentSpace).collection('tasks').doc(id);
+          batch.delete(ref);
+        });
+        batch.commit().catch(()=>{});
+      }
+      render();
+    });
+
+    document.getElementById('clearAll').addEventListener('click', () => {
+      if(!confirm('Clear all tasks locally (and remotely if in a team)?')) return;
+      const ids = localTasks.map(t => t.id);
+      localTasks = [];
+      saveLocalTasks();
+      if(currentSpace){
+        const batch = db.batch();
+        ids.forEach(id => batch.delete(db.collection('spaces').doc(currentSpace).collection('tasks').doc(id)));
+        batch.commit().catch(()=>{});
+      }
+      render();
+    });
+
+    function render(){
+      taskListEl.innerHTML = '';
+      if(!localTasks.length) { emptyState.hidden = false; taskCount.textContent = '0 tasks'; return; }
+      emptyState.hidden = true;
+      localTasks.forEach(task => {
+        const li = document.createElement('li');
+        li.className = 'task-item';
+        li.dataset.id = task.id;
+        li.innerHTML = `
+          <div class="task-left">
+            <button class="check ${task.done ? 'checked' : ''}">${task.done ? '✓' : ''}</button>
+            <div class="task-title">${escapeHtml(task.text)}</div>
+            <div class="task-meta"><span class="badge">${escapeHtml(task.priority)}</span></div>
+          </div>
+          <div class="item-actions">
+            <button class="icon-btn edit">✎</button>
+            <button class="icon-btn delete">🗑</button>
+          </div>
+        `;
+        const check = li.querySelector('.check');
+        const editBtn = li.querySelector('.edit');
+        const delBtn = li.querySelector('.delete');
+
+        check.addEventListener('click', () => toggleDone(task.id));
+        delBtn.addEventListener('click', () => deleteTask(task.id));
+        editBtn.addEventListener('click', () => editTask(task.id));
+
+        taskListEl.appendChild(li);
+      });
+      taskCount.textContent = localTasks.length;
+    }
+
+    function toggleDone(id){
+      const idx = localTasks.findIndex(t => t.id === id);
+      if(idx < 0) return;
+      localTasks[idx].done = !localTasks[idx].done;
+      saveLocalTasks();
+      if(currentSpace){
+        const ref = db.collection('spaces').doc(currentSpace).collection('tasks').doc(id);
+        ref.set(localTasks[idx]).catch(()=>{});
+      }
+      render();
+    }
+
+    function deleteTask(id){
+      if(!confirm('Delete this task?')) return;
+      localTasks = localTasks.filter(t => t.id !== id);
+      saveLocalTasks();
+      if(currentSpace) db.collection('spaces').doc(currentSpace).collection('tasks').doc(id).delete().catch(()=>{});
+      render();
+    }
+
+    function editTask(id){
+      const task = localTasks.find(t => t.id === id);
+      if(!task) return;
+      const newText = prompt('Edit task', task.text);
+      if(newText == null) return;
+      task.text = newText.trim() || task.text;
+      saveLocalTasks();
+      if(currentSpace) db.collection('spaces').doc(currentSpace).collection('tasks').doc(id).set(task).catch(()=>{});
+      render();
+    }
+
+    // Local storage helpers
+    function saveLocalTasks(){ localStorage.setItem(LS_KEY, JSON.stringify(localTasks)); }
+    function loadTasks(){ try { return JSON.parse(localStorage.getItem(LS_KEY) || '[]'); } catch { return []; } }
+
+    // Basic presence (counts recent presence docs)
+    // updated in setSpace()
+
+    // Utility
+    function escapeHtml(s){ return String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;'); }
+
+    // Initial defaults: set personal space if logged in
+    auth.onAuthStateChanged(u => {
+      user = u;
+      if(user) { loginBtn.hidden = true; logoutBtn.hidden = false; setSpace(`user_${user.uid}`); }
+      else { loginBtn.hidden = false; logoutBtn.hidden = true; setSpace(null); }
+    });
+
+    // expose setSpace globally for quick testing in console
+    window.setSpace = setSpace;
+
+  })();
+  </script>
+</body>
+</html>
